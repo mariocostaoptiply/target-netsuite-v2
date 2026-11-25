@@ -2,6 +2,7 @@ import json
 import requests
 from typing import List, Dict, Optional, Set
 from collections import defaultdict
+from time import sleep
 
 from oauthlib import oauth1
 from requests_oauthlib import OAuth1
@@ -758,16 +759,23 @@ class SuiteTalkRestClient:
 
         json_data = json.dumps(data, cls=HGJSONEncoder) if data else None
 
-        res = requests.request(
-            method=method,
-            url=url,
-            params=request_params,
-            headers=request_headers,
-            data=json_data,
-            verify=True,
-            auth=oauth,
-            timeout=timeout,
-        )
+        max_attempts = 6 if method == "POST" and url == self.suiteql_url else 1
+        for attempt in range(max_attempts):
+            res = requests.request(
+                method=method,
+                url=url,
+                params=request_params,
+                headers=request_headers,
+                data=json_data,
+                verify=True,
+                auth=oauth,
+                timeout=timeout,
+            )
+            if res.status_code != 429 or attempt == max_attempts - 1:
+                break
+            delay = 4 * (2 ** attempt)
+            self.logger.warning(f"NetSuite SuiteQL returned HTTP 429; retrying in {delay}s.")
+            sleep(delay)
 
         if res.status_code >= 400:
             self.logger.error(f"Error when making request: {res.request.method} {res.request.url} {res.request.body}: {res.status_code} {res.reason} {res.text}")

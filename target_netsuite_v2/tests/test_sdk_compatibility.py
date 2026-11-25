@@ -75,6 +75,14 @@ def transport(monkeypatch):
         response.request = requests.Request(method, url, data=data).prepare()
         if "/query/" in url:
             query = payload["q"]
+            table = re.search(r"\bFROM\s+(\w+)", query, re.IGNORECASE).group(1).lower()
+            lookup = "contact" if "CompanyContactRelationship" in query else table
+            statuses = transport_data.get("query_statuses", {}).get(lookup, [])
+            if statuses:
+                response.status_code = statuses.pop(0)
+                if response.status_code != 200:
+                    response._content = json.dumps({"o:errorDetails": [{"detail": "Synthetic rate limit"}]}).encode()
+                    return response
             if "CompanyContactRelationship" in query:
                 transport_data["contact_queries"].append((query, kwargs))
                 if transport_data.get("contact_exception"):
@@ -91,7 +99,6 @@ def transport(monkeypatch):
                     body = {"items": [dict(zip(columns, row)) for row in cursor], "hasMore": False}
                 response._content = json.dumps(body).encode()
                 return response
-            table = re.search(r"\bFROM\s+(\w+)", query, re.IGNORECASE).group(1).lower()
             if "transactionLine" in query or "NextTransactionLineLink" in query:
                 items = []
             elif table == "transaction":
@@ -290,14 +297,22 @@ def test_configured_purchase_order_due_date_also_moves_off_weekend(target, trans
     assert state["bookmarks"]["PurchaseOrders"][-1]["success"] is True
 
 
-def test_rejected_purchase_order_is_reported_as_failed(target, transport, capsys):
-    transport["status"] = 400
+@pytest.mark.parametrize("status", [400, 429])
+@pytest.mark.parametrize("existing", [False, True])
+def test_rejected_purchase_order_is_reported_as_failed(target, transport, capsys, monkeypatch, status, existing):
+    delays = []
+    monkeypatch.setattr("target_netsuite_v2.suite_talk_client.sleep", delays.append)
+    transport["status"] = status
+    if existing:
+        transport["transactions"]["PurchOrd"] = [{"internalId": "100", "externalId": "synthetic-rejected", "subsidiaryId": "1"}]
     state = ingest(target, "PurchaseOrders", {"externalId": "synthetic-rejected", "vendorId": "20", "lineItems": [PO_LINE]}, capsys)
 
     bookmark = state["bookmarks"]["PurchaseOrders"][-1]
     assert bookmark["success"] is False
     assert "Rejected test record" in bookmark["error"]
     assert state["summary"]["PurchaseOrders"]["fail"] == 1
+    assert len(transport["writes"]) == 1
+    assert delays == []
 
 
 def test_missing_vendor_emits_explicit_failure_without_writing(target, transport, capsys):
@@ -382,6 +397,21 @@ def test_disabled_vendor_contact_lookup_preserves_supplied_contact(target, trans
 @pytest.mark.parametrize("target_config", [{"vendor_transaction_contact": True}], indirect=True)
 @pytest.mark.usefixtures("contact_db")
 class TestVendorTransactionContact:
+    @pytest.mark.parametrize("lookup", ["vendor", "contact"])
+    def test_rate_limited_lookup_backs_off_then_posts(self, target, transport, capsys, monkeypatch, lookup):
+        delays = []
+        monkeypatch.setattr("target_netsuite_v2.suite_talk_client.sleep", delays.append)
+        transport["query_statuses"] = {lookup: [429] * 5 + [200]}
+        state = ingest(target, "PurchaseOrders", {
+            "externalId": "synthetic-rate-limited", "vendorId": "20", "lineItems": [PO_LINE],
+        }, capsys)
+        assert delays == [4, 8, 16, 32, 64]
+        assert len(transport["writes"]) == 1
+        payload = transport["writes"][0][2]
+        assert payload["entity"] == {"id": "20"}
+        assert payload["custbody_transaction_contact"] == {"id": "101"}
+        assert state["bookmarks"]["PurchaseOrders"][-1]["success"] is True
+
     def test_latest_valid_po_contact_replaces_stale_contact_and_keeps_other_fields(self, target, transport, capsys):
         record = {
             "externalId": "synthetic-live-contact", "vendorId": "20", "lineItems": [PO_LINE],
@@ -455,7 +485,9 @@ class TestVendorTransactionContact:
         assert state["bookmarks"]["Bills"][-1]["success"] is True
 
     @pytest.mark.parametrize("status", [401, 403, 429, 500])
-    def test_contact_http_failure_blocks_po_and_emits_failure_state(self, target, transport, capsys, status):
+    def test_contact_http_failure_blocks_po_and_emits_failure_state(self, target, transport, capsys, monkeypatch, status):
+        delays = []
+        monkeypatch.setattr("target_netsuite_v2.suite_talk_client.sleep", delays.append)
         transport["contact_status"] = status
         state = ingest(target, "PurchaseOrders", {
             "externalId": "synthetic-contact-error", "vendorId": "20", "lineItems": [PO_LINE],
@@ -466,6 +498,8 @@ class TestVendorTransactionContact:
         assert "Contact lookup denied" in bookmark["error"]
         assert transport["writes"] == []
         assert state["summary"]["PurchaseOrders"]["fail"] == 1
+        assert delays == ([4, 8, 16, 32, 64] if status == 429 else [])
+        assert len(transport["contact_queries"]) == (6 if status == 429 else 1)
 
     def test_contact_timeout_blocks_po(self, target, transport, capsys):
         transport["contact_exception"] = requests.Timeout("Synthetic contact timeout")

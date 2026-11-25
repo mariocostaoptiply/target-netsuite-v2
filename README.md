@@ -56,6 +56,9 @@ the record bookmark, and increment the stream summary's `fail` counter.
 PO weekend `dueDate` values move to Monday, preserving time and timezone.
 Missing dates and `issueDate` stay unchanged.
 
+Read-only SuiteQL lookups retry HTTP 429 up to five times, waiting 4, 8, 16, 32 and 64 seconds.
+Record writes are not retried.
+
 ### Executing the Target Directly
 
 ```bash
