@@ -1,11 +1,13 @@
 import json
-import requests
-from typing import List, Dict, Optional, Set
+import re
 from collections import defaultdict
+from typing import Dict, List, Optional, Set
 
+import requests
 from oauthlib import oauth1
 from requests_oauthlib import OAuth1
 from target_hotglue.common import HGJSONEncoder
+
 
 class SuiteTalkRestClient:
     ref_select_clauses = {
@@ -72,8 +74,78 @@ class SuiteTalkRestClient:
         url = f"{self.record_url}/{record_type}"
         response = self._make_request(url, "POST", data=record)
         success, error_message = self._validate_response(response)
+        if (
+            record_type == "purchaseOrder"
+            and response.status_code == 400
+            and json.loads(error_message) == [{
+                "detail": "Error while accessing a resource. "
+                          "Please specify an email address to send to.",
+                "o:errorCode": "USER_ERROR",
+            }]
+        ):
+            response = self._retry_purchase_order_with_email(record, response)
+            success, error_message = self._validate_response(response)
         record_id = self._extract_id_from_response_header(response.headers)
         return record_id, success, error_message
+
+    def _retry_purchase_order_with_email(self, record, original_response):
+        contact = record.get("custbody_transaction_contact")
+        vendor = record.get("entity")
+        if record.get("email") or not isinstance(contact, dict) or not isinstance(vendor, dict):
+            return original_response
+
+        contact_id = str(contact.get("id") or "")
+        vendor_id = str(vendor.get("id") or "")
+        external_id = str(record.get("externalId") or "")
+        if (
+            not re.fullmatch(r"[1-9][0-9]*", contact_id)
+            or not re.fullmatch(r"[1-9][0-9]*", vendor_id)
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", external_id)
+        ):
+            return original_response
+
+        try:
+            response = self._make_request(
+                f"{self.record_url}/contact/{contact_id}", "GET", timeout=(10, 60)
+            )
+            if response.status_code != 200:
+                return original_response
+            contact = response.json()
+            company_id = str((contact.get("company") or {}).get("id") or "")
+            email = contact.get("email")
+            email = email.strip() if isinstance(email, str) else ""
+        except (requests.RequestException, ValueError, AttributeError):
+            self.logger.warning("PO email recovery skipped: selected contact could not be read.")
+            return original_response
+
+        if not all((
+            str(contact.get("id")) == contact_id,
+            company_id == vendor_id,
+            contact.get("isInactive") is False,
+            email,
+        )):
+            self.logger.warning(
+                "PO email recovery skipped: contact is inactive, unrelated, or has no email."
+            )
+            return original_response
+
+        try:
+            response = self._make_request(
+                f"{self.record_url}/purchaseOrder/eid:{external_id}", "GET", timeout=(10, 60)
+            )
+        except requests.RequestException:
+            self.logger.warning("PO email recovery skipped: order absence could not be verified.")
+            return original_response
+        if response.status_code != 404:
+            self.logger.warning(
+                "PO email recovery skipped: order exists or absence could not be verified."
+            )
+            return original_response
+
+        return self._make_request(
+            f"{self.record_url}/purchaseOrder", "POST",
+            data={**record, "email": email}, timeout=(10, 60)
+        )
 
     def create_item(self, item):
         url = self.get_item_url(item)
@@ -665,7 +737,7 @@ class SuiteTalkRestClient:
 
         return True, None, default_addresses
 
-    def _make_request(self, url, method, data=None, params=None, headers=None):
+    def _make_request(self, url, method, data=None, params=None, headers=None, timeout=None):
         request_headers = {"Content-Type": "application/json"}
         if headers:
             request_headers.update(headers)
@@ -692,6 +764,7 @@ class SuiteTalkRestClient:
             headers=request_headers,
             data=json_data,
             verify=True,
+            timeout=timeout,
             auth=oauth
         )
 
